@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     # Giới hạn dung lượng upload file cho audio (bytes). Mặc định 100MB
     max_audio_size: int = 100 * 1024 * 1024
 
+    # Giới hạn dung lượng upload video (bytes). Mặc định 200MB
+    max_video_size: int = 200 * 1024 * 1024
+
     # Whisper model settings | whisper-local (dev) or whisper-large-v3 (Groq API)
     transcription_engine: str = "Groq"
     whisper_model: str = "medium"

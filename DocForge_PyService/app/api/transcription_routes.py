@@ -13,10 +13,12 @@ from app.core.config import settings
 from app.media.transcription.base import TranscriptionError, Segment
 from app.media.transcription.formatter import TranscriptionFormat, render
 from app.media.transcription.service import transcribe_audio
+from app.media.transcription.video import extract_audio_from_video, is_ffmpeg_available
 
 router = APIRouter(prefix="/transcribe", tags=["Transcription"])
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".wma", ".alac", ".opus"}
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".mpeg", ".mpg"}
 
 
 def _save_uploaded_file(upload_file: UploadFile, dest_path: Path) -> Path:
@@ -37,6 +39,24 @@ def _save_uploaded_file(upload_file: UploadFile, dest_path: Path) -> Path:
             buffer.write(chunk)
     return dest_file_path
 
+def _save_uploaded_file_with_limit(
+    upload_file: UploadFile, dest_path: Path, *, max_size: int
+) -> Path:
+    dest_path.mkdir(parents=True, exist_ok=True)
+    dest_file_path = dest_path / Path(upload_file.filename or "upload").name
+    size = 0
+    with dest_file_path.open("wb") as buffer:
+        while chunk := upload_file.file.read(1024 * 1024):
+            size += len(chunk)
+            if size > max_size:
+                buffer.close()
+                shutil.rmtree(dest_path, ignore_errors=True)
+                raise HTTPException(
+                    status_code=413,
+                    detail="File quá lớn. Vui lòng tải lên tệp nhỏ hơn.",
+                )
+            buffer.write(chunk)
+    return dest_file_path
 
 def _cleanup_stale_jobs(work_dir: Path, ttl_seconds: int = 2 * 60 * 60) -> None:
     """Xoá các job_dir cũ hơn ttl_seconds, gọi lazy mỗi khi có request mới"""
@@ -141,6 +161,7 @@ async def transcribe_audio_to_file(
 async def transcribe_preview(
     background_tasks: BackgroundTasks,
     audio_file: UploadFile | None = File(None, description="File audio"),
+    video_file: UploadFile | None = File(None, description="File video (sẽ tách audio bằng ffmpeg)"),
     job_id: str | None = Form(None, description="ID của job đã upload trước đó"),
     language: str | None = Form(
         None,
@@ -148,7 +169,7 @@ async def transcribe_preview(
     ),
     prompt: str | None = Form(
         None,
-        description="Gợi ý ngữ cảnh / từ khó (optional). VD: 'Truyện Dế Mèn phiêu lưu ký'",
+        description="Gợi ý ngữ cảnh / từ khó (optional)",
     ),
 ):
     """
@@ -158,11 +179,12 @@ async def transcribe_preview(
     # Cleanup stale jobs (lazy cleanup)
     _cleanup_stale_jobs(settings.work_dir)
 
-    # Validate input: exactly one of audio_file or job_id
-    if bool(audio_file) == bool(job_id):
+    # Validate input:
+    provided = sum(bool(x) for x in (audio_file, video_file, job_id))
+    if provided != 1:
         raise HTTPException(
             status_code=400,
-            detail="Phải cung cấp đúng một trong hai: audio_file hoặc job_id",
+            detail="Phải cung cấp đúng một trong ba: audio_file, video_file hoặc job_id",
         )
 
     lang = language.strip() if language and language.strip() else None
@@ -178,6 +200,44 @@ async def transcribe_preview(
             raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Lỗi lưu file: {e}")
+
+    if video_file:
+        filename = video_file.filename or ""
+        ext = Path(filename).suffix.lower()
+        if not filename or ext not in VIDEO_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File video không hợp lệ. Chỉ chấp nhận: {', '.join(sorted(VIDEO_EXTENSIONS))}",
+            )
+        if not is_ffmpeg_available():
+            raise HTTPException(
+                status_code=503,
+                detail="Máy chủ chưa cài ffmpeg. Không thể xử lý video. Vui lòng cài ffmpeg rồi thử lại.",
+            )
+
+        job_id = uuid.uuid4().hex
+        job_dir = settings.work_dir / job_id
+        try:
+            # Lưu video (dùng limit video)
+            video_path = _save_uploaded_file_with_limit(
+                video_file, job_dir, max_size=settings.max_video_size
+            )
+            # Tách audio → WAV
+            audio_path = extract_audio_from_video(video_path, job_dir / "extracted")
+            # (tuỳ chọn) xoá file video gốc để tiết kiệm dung lượng
+            try:
+                video_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        except HTTPException:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        except TranscriptionError as e:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(e)) from e
+        except Exception as e:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(status_code=500, detail=f"Lỗi xử lý video: {e}") from e
     else:
         # Re-transcribe: find audio file by job_id
         job_dir = settings.work_dir / job_id
